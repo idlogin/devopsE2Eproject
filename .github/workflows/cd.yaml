@@ -1,0 +1,241 @@
+# ──────────────────────────────────────────────────────────────────────
+# CD Pipeline — deploys to EKS via ArgoCD after CI succeeds
+# Triggers: after CI completes on main, or manual dispatch
+# ──────────────────────────────────────────────────────────────────────
+name: CD Pipeline
+
+on:
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Docker image tag to deploy (e.g. abc1234)"
+        required: true
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: devops-e2e-app
+  EKS_CLUSTER_NAME: devops-e2e-cluster
+  ROLLOUT_NAME: devops-e2e-app
+  APP_NAMESPACE: devops-e2e
+
+permissions:
+  contents: write   # needed to push kustomization changes
+
+jobs:
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    # Only run if CI succeeded (or manual dispatch)
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── Resolve the image tag ──────────────────────────────────────
+      - name: Determine image tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.image_tag }}"
+          else
+            # Use the SHA from the workflow_run that triggered us
+            SHA="${{ github.event.workflow_run.head_sha }}"
+            TAG=$(echo "$SHA" | cut -c1-7)
+          fi
+          REGISTRY="${{ steps.ecr-login.outputs.registry }}"
+          FULL_IMAGE="${REGISTRY}/${{ env.ECR_REPOSITORY }}:${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "full_image=${FULL_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
+          echo "Deploying image: ${FULL_IMAGE}"
+
+      # ── Verify image exists in ECR ─────────────────────────────────
+      - name: Verify image exists in ECR
+        run: |
+          aws ecr describe-images \
+            --repository-name ${{ env.ECR_REPOSITORY }} \
+            --image-ids imageTag=${{ steps.tag.outputs.tag }} \
+            --region ${{ env.AWS_REGION }} || {
+              echo "::error::Image tag ${{ steps.tag.outputs.tag }} not found in ECR"
+              exit 1
+            }
+
+      # ── Update Kustomization with new image tag ────────────────────
+      - name: Update Kustomize image tag
+        working-directory: k8s/overlays/production
+        run: |
+          # Install kustomize
+          curl -sL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
+          sudo mv kustomize /usr/local/bin/
+
+          # Update the image reference
+          kustomize edit set image \
+            "IMAGE_PLACEHOLDER=${{ steps.tag.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.tag }}"
+
+          echo "Updated kustomization.yaml:"
+          cat kustomization.yaml
+
+      # ── Commit & push the updated manifest ─────────────────────────
+      - name: Commit updated manifests
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add k8s/overlays/production/kustomization.yaml
+          git diff --staged --quiet && {
+            echo "No changes to commit."
+            exit 0
+          }
+          git commit -m "chore(deploy): update image to ${{ steps.tag.outputs.tag }} [skip ci]"
+          git push
+
+      # ── Install kubectl argo rollouts plugin ────────────────────────
+      - name: Install Argo Rollouts kubectl plugin
+        run: |
+          curl -LO https://github.com/argoproj/argo-rollouts/releases/latest/download/kubectl-argo-rollouts-linux-amd64
+          chmod +x kubectl-argo-rollouts-linux-amd64
+          sudo mv kubectl-argo-rollouts-linux-amd64 /usr/local/bin/kubectl-argo-rollouts
+          kubectl argo rollouts version
+
+      # ── Configure kubectl for EKS ─────────────────────────────────
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.EKS_CLUSTER_NAME }} \
+            --region ${{ env.AWS_REGION }}
+
+      # ── Wait for ArgoCD sync ───────────────────────────────────────
+      - name: Wait for ArgoCD sync
+        run: |
+          echo "Waiting for ArgoCD to detect and sync the change..."
+          # Give ArgoCD time to pick up the git commit (default poll: 3 min)
+          # We check rollout status directly since ArgoCD will trigger it
+          sleep 15
+
+          echo "Checking rollout status..."
+          for i in $(seq 1 30); do
+            STATUS=$(kubectl get rollout ${{ env.ROLLOUT_NAME }} \
+              -n ${{ env.APP_NAMESPACE }} \
+              -o jsonpath='{.status.phase}' 2>/dev/null || echo "NotFound")
+
+            echo "  Attempt $i/30 — Rollout phase: $STATUS"
+
+            if [[ "$STATUS" == "Healthy" ]]; then
+              echo "Rollout is healthy!"
+              break
+            elif [[ "$STATUS" == "Degraded" ]]; then
+              echo "::error::Rollout is degraded. Triggering abort."
+              kubectl argo rollouts abort ${{ env.ROLLOUT_NAME }} \
+                -n ${{ env.APP_NAMESPACE }} 2>/dev/null || true
+              exit 1
+            fi
+
+            sleep 10
+          done
+
+      # ── Smoke test the active service ──────────────────────────────
+      - name: Smoke test
+        run: |
+          echo "Running smoke test against active service..."
+          # Port-forward in background
+          kubectl port-forward svc/devops-e2e-active 8080:80 \
+            -n ${{ env.APP_NAMESPACE }} &
+          PF_PID=$!
+          sleep 5
+
+          # Test health endpoint
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/healthz || echo "000")
+          kill $PF_PID 2>/dev/null || true
+
+          if [[ "$HTTP_CODE" == "200" ]]; then
+            echo "Smoke test passed (HTTP $HTTP_CODE)"
+          else
+            echo "::error::Smoke test failed (HTTP $HTTP_CODE)"
+            echo "Triggering rollback..."
+            kubectl argo rollouts undo ${{ env.ROLLOUT_NAME }} \
+              -n ${{ env.APP_NAMESPACE }} 2>/dev/null || true
+            exit 1
+          fi
+
+      # ── Deployment summary ─────────────────────────────────────────
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "### Deployment Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Image:** \`${{ steps.tag.outputs.full_image }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Cluster:** \`${{ env.EKS_CLUSTER_NAME }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Namespace:** \`${{ env.APP_NAMESPACE }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Strategy:** Blue-Green via Argo Rollouts" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Status:** Deployed successfully" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Rollback job — runs only if deploy fails ───────────────────────
+  rollback:
+    name: Auto-Rollback
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: failure()
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install Argo Rollouts kubectl plugin
+        run: |
+          curl -LO https://github.com/argoproj/argo-rollouts/releases/latest/download/kubectl-argo-rollouts-linux-amd64
+          chmod +x kubectl-argo-rollouts-linux-amd64
+          sudo mv kubectl-argo-rollouts-linux-amd64 /usr/local/bin/kubectl-argo-rollouts
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.EKS_CLUSTER_NAME }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Execute rollback
+        run: |
+          echo "::warning::Deployment failed — executing automatic rollback"
+
+          # Abort any in-progress rollout
+          kubectl argo rollouts abort ${{ env.ROLLOUT_NAME }} \
+            -n ${{ env.APP_NAMESPACE }} 2>/dev/null || true
+
+          # Undo to previous revision
+          kubectl argo rollouts undo ${{ env.ROLLOUT_NAME }} \
+            -n ${{ env.APP_NAMESPACE }} 2>/dev/null || {
+              echo "kubectl-argo-rollouts not available, using kubectl patch"
+              kubectl rollout undo deployment/${{ env.ROLLOUT_NAME }} \
+                -n ${{ env.APP_NAMESPACE }} || true
+            }
+
+          echo "Waiting for rollback to stabilize..."
+          sleep 30
+
+          STATUS=$(kubectl get rollout ${{ env.ROLLOUT_NAME }} \
+            -n ${{ env.APP_NAMESPACE }} \
+            -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+          echo "Rollout status after rollback: $STATUS"
+
+          echo "### Rollback Executed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Reason:** Deployment or smoke test failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Status after rollback:** \`$STATUS\`" >> "$GITHUB_STEP_SUMMARY"

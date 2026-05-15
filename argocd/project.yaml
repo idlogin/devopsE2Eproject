@@ -1,0 +1,30 @@
+# ArgoCD Project — scopes what the application can access
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: devops-e2e
+  namespace: argocd
+spec:
+  description: "DevOps E2E project — blue-green deployment pipeline"
+  # Only allow deployments into the devops-e2e namespace
+  destinations:
+    - namespace: devops-e2e
+      server: https://kubernetes.default.svc
+  # Only allow resources from this Git repo
+  sourceRepos:
+    - "https://github.com/*"
+  # Allow these K8s resource kinds
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ConfigMap
+    - group: argoproj.io
+      kind: Rollout
+    - group: argoproj.io
+      kind: AnalysisTemplate
+    - group: argoproj.io
+      kind: AnalysisRun

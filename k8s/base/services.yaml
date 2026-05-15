@@ -1,0 +1,37 @@
+# Active service — receives production traffic
+apiVersion: v1
+kind: Service
+metadata:
+  name: devops-e2e-active
+  namespace: devops-e2e
+  labels:
+    app: devops-e2e-app
+    role: active
+spec:
+  type: ClusterIP
+  selector:
+    app: devops-e2e-app
+  ports:
+    - port: 80
+      targetPort: 3000
+      protocol: TCP
+      name: http
+---
+# Preview service — routes to the new (blue/green candidate) version
+apiVersion: v1
+kind: Service
+metadata:
+  name: devops-e2e-preview
+  namespace: devops-e2e
+  labels:
+    app: devops-e2e-app
+    role: preview
+spec:
+  type: ClusterIP
+  selector:
+    app: devops-e2e-app
+  ports:
+    - port: 80
+      targetPort: 3000
+      protocol: TCP
+      name: http

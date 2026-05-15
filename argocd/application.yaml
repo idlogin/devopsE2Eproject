@@ -1,0 +1,33 @@
+# ArgoCD Application — tells ArgoCD what to deploy and where
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: devops-e2e-app
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: devops-e2e
+  source:
+    # ── UPDATE this to your GitHub repo URL ──
+    repoURL: https://github.com/idlogin/devopsE2Eproject.git
+    targetRevision: main
+    path: k8s/overlays/production
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: devops-e2e
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 1m

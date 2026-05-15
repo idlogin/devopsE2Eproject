@@ -1,0 +1,72 @@
+# Argo Rollout with Blue-Green deployment strategy
+# Replaces a standard Deployment — managed by Argo Rollouts controller
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: devops-e2e-app
+  namespace: devops-e2e
+  labels:
+    app: devops-e2e-app
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: devops-e2e-app
+  template:
+    metadata:
+      labels:
+        app: devops-e2e-app
+    spec:
+      containers:
+        - name: app
+          image: IMAGE_PLACEHOLDER
+          ports:
+            - containerPort: 3000
+              protocol: TCP
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: APP_VERSION
+              value: "1.0.0"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 3000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+      terminationGracePeriodSeconds: 15
+  strategy:
+    blueGreen:
+      # The active service routes production traffic
+      activeService: devops-e2e-active
+      # The preview service routes traffic to the new version for validation
+      previewService: devops-e2e-preview
+      # Auto-promote after the new version passes readiness checks
+      autoPromotionEnabled: true
+      # Seconds to wait before auto-promoting (gives time for smoke tests)
+      autoPromotionSeconds: 30
+      # Keep old ReplicaSet scaled down (not terminated) for fast rollback
+      scaleDownDelaySeconds: 30
+      scaleDownDelayRevisionLimit: 1
+      # Anti-affinity to spread pods across nodes
+      antiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          weight: 100
